@@ -35,8 +35,10 @@ if ($skipHostingBudle -eq $false) {
     # $url = "https://download.visualstudio.microsoft.com/download/pr/4956ec5e-8502-4454-8f28-40239428820f/e7181890eed8dfa11cefbf817c4e86b0/dotnet-hosting-8.0.11-win.exe"
     # $HostingBudle = "Microsoft ASP.NET Core 8.0.15 Hosting Bundle Options"
     # $url = "https://builds.dotnet.microsoft.com/dotnet/aspnetcore/Runtime/8.0.15/dotnet-hosting-8.0.15-win.exe"
+    # $HostingBudle = "Microsoft ASP.NET Core 10.0.15 Hosting Bundle Options"
+    # $url = "https://builds.dotnet.microsoft.com/dotnet/aspnetcore/Runtime/10.0.15/dotnet-hosting-10.0.15-win.exe"
     # .\Support\CheckAndDownload.ps1 $HostingBudle $url 
-    winget install Microsoft.DotNet.HostingBundle.8
+    winget install Microsoft.DotNet.HostingBundle.10
 }
 
 PrintFileName $MyInvocation.MyCommand.Name

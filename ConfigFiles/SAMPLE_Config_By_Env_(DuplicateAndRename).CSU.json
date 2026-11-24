@@ -5,7 +5,7 @@
     "CPOSUrl": "",
     "Thumbprint": "",
     "__Comment2_": "La siguiente data puede ser común a todos los entornos DEVs, la data previa puede ser diferente en cada entorno",
-    "CSUSetupPath": ".\\CSU.9.52\\CommerceStoreScaleUnitSetup.exe",
+    "CSUSetupPath": ".\\CSU.9.59\\CommerceStoreScaleUnitSetup.exe",
     "CSUChannelConfig": ".\\ConfigFiles\\CommerceChannelConfig.xml",
     "CSUHttpPort": "446",
     "TelemetryAppName": "",
