@@ -1,5 +1,8 @@
 param (
     [string]$RepoName
+    ,
+    # Carpeta donde se deja el .zip del paquete
+    [string]$PackagesPath = "K:\PaquetesCSU"
 )
 
 if (-not $RepoName) {
@@ -135,7 +138,7 @@ $hora = $now.ToString("HH.mmtt")
 $zipName = "AIOPCSU_{0}_{1}.zip" -f $fecha, $hora
 
 # Nueva ruta de destino
-$paquetesPath = "K:\Axxon\PaquetesCSU"
+$paquetesPath = $PackagesPath
 if (-not (Test-Path $paquetesPath)) {
     New-Item -Path $paquetesPath -ItemType Directory -Force | Out-Null
 }

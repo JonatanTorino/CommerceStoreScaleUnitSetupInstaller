@@ -1,4 +1,4 @@
-# SupportFunctions.ps1
+﻿# SupportFunctions.ps1
 # Descripción: Módulo con funciones de soporte reutilizables
 
 # Definir información del módulo
@@ -467,5 +467,250 @@ function Get-HWSParameters{
         Config = $configXml
         HttpPort = $httpPort
         RetailServerURL = $RetailServerURL
+    }
+}
+
+function Invoke-CSUInstaller {
+    # Corre el instalador sealed del CSU con los parámetros del JSON y devuelve su código de salida.
+    # Usa rutas relativas: se llama desde la raíz del repositorio.
+    param (
+        [Parameter(Mandatory = $true)]
+        $Csu
+    )
+
+    # Quitar la marca "unblock" del archivo descargado
+    Unblock-File -Path $Csu.SetupPath
+
+    $RetailServerAadResourceId = "api://" + $Csu.RetailServerAadClientId
+
+    # Construye el comando usando las variables
+    $command = "$($Csu.SetupPath) install"`
+        + " --Config `"$($Csu.ChannelConfig)`""`
+        + " --port " + $Csu.HttpPort`
+        + " --SslCertThumbprint " + $Csu.Thumbprint`
+        + " --AsyncClientCertThumbprint " + $Csu.Thumbprint`
+        + " --RetailServerCertThumbprint " + $Csu.Thumbprint`
+        + " --RetailServerAadResourceId $RetailServerAadResourceId"`
+        + " --RetailServerAadClientId " + $Csu.RetailServerAadClientId`
+        + " --CposAadClientId " + $Csu.CposAadClientId`
+        + " --AsyncClientAadClientId " + $Csu.AsyncClientAadClientId`
+        + " --TrustSqlServerCertificate" `
+        + " --SkipScaleUnitHealthCheck"
+    # Ej de como usar condicionales para concatenar parámetros
+    # + $(if ($skipOPOSCheck) { " --skipOPOSCheck"} )
+
+    Write-Host $command
+    # Out-Host: la salida del instalador se muestra y no se mezcla con el código de salida que devuelve la función
+    Invoke-Expression $command | Out-Host
+    return $LASTEXITCODE
+}
+
+function Invoke-CSUPostInstall {
+    # Corre los scripts de PostInstall en orden. Usa rutas relativas: se llama desde la raíz del repositorio.
+    param (
+        [Parameter(Mandatory = $true)]
+        $Csu
+    )
+
+    .\PostInstall\AddHealthCheckAndEnableSwaggerSetting.ps1
+    .\PostInstall\ChangeAsyncInterval.ps1 $Csu.IntervalAsyncClient
+    .\PostInstall\ChangeDefaultTimeout.Pos.Framework.js.ps1
+    .\PostInstall\ChangePosConfig.ps1 $Csu.RetailServerURL #La instalacion del RSSU posee una URL local, con este ps1 se cambia por la URL pública
+    .\PostInstall\SetupIISWebSiteCSU.ps1 $Csu.RetailServerURL
+}
+
+function Get-ChannelConfigPath {
+    # Resuelve CSUChannelConfig del JSON: tal cual, relativo al JSON o relativo a la raíz del repositorio.
+    param (
+        [Parameter(Mandatory = $true)]
+        $Csu,
+
+        [Parameter(Mandatory = $true)]
+        [string]$JsonFile
+    )
+
+    $candidatePaths = @(
+        $Csu.ChannelConfig,
+        (Join-Path -Path (Split-Path -Parent $JsonFile) -ChildPath $Csu.ChannelConfig),
+        (Join-Path -Path (Split-Path -Parent $PSScriptRoot) -ChildPath $Csu.ChannelConfig)
+    )
+    foreach ($candidatePath in $candidatePaths) {
+        if (Test-Path -LiteralPath $candidatePath -PathType Leaf) {
+            return (Resolve-Path -LiteralPath $candidatePath).Path
+        }
+    }
+
+    throw "El archivo ChannelConfig '$($Csu.ChannelConfig)' no existe."
+}
+
+function Assert-ChannelConfigHQ {
+    # Controla a qué HQ apunta StoreSystemAosUrl del configuration file:
+    # Local para un OneBox (el AOS de esta máquina), Remote para un UDE (cualquier otro).
+    param (
+        [Parameter(Mandatory = $true)]
+        [string]$ChannelConfigPath,
+
+        [Parameter(Mandatory = $true)]
+        [ValidateSet('Local', 'Remote')]
+        [string]$Expected
+    )
+
+    [xml]$channelConfigXml = Get-Content -LiteralPath $ChannelConfigPath -Raw -ErrorAction Stop
+    $aosUrl = Assert-NotNullOrWhiteSpace -Name 'StoreSystemAosUrl' -Value (Get-XmlAppSettingValue -ConfigXml $channelConfigXml -Key 'StoreSystemAosUrl')
+
+    [Uri]$aosUri = $null
+    if (-not [Uri]::TryCreate($aosUrl, [UriKind]::Absolute, [ref]$aosUri)) {
+        throw "StoreSystemAosUrl no es una URL válida: $aosUrl"
+    }
+    Write-Host "HQ del configuration file: $aosUrl"
+
+    $localHosts = @()
+    try {
+        $localHosts = @(Get-WebBinding -Name 'AOSService' -ErrorAction Stop |
+            ForEach-Object { ($_.bindingInformation -split ':')[-1] } |
+            Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
+    }
+    catch {
+        Write-Host -ForegroundColor Yellow "No se pudieron leer los bindings del sitio AOSService: $($_.Exception.Message)"
+    }
+
+    if ($localHosts.Count -eq 0) {
+        Write-Host -ForegroundColor Yellow "No se encontró un AOS local para comparar; se sigue sin este control."
+        return
+    }
+
+    $isLocal = $localHosts -contains $aosUri.Host
+    if ($Expected -eq 'Remote' -and $isLocal) {
+        throw "StoreSystemAosUrl ($aosUrl) es el AOS de esta máquina. Para un OneBox usar InstallCSU.ps1; para un UDE, descargar el configuration file desde el HQ del UDE."
+    }
+    if ($Expected -eq 'Local' -and -not $isLocal) {
+        throw "StoreSystemAosUrl ($aosUrl) no es el AOS de esta máquina. Para un UDE usar InstallCSU.UDE.ps1."
+    }
+}
+
+function Invoke-LocalSql {
+    param (
+        [Parameter(Mandatory = $true)]
+        [string]$Query
+    )
+
+    $sqlcmd = Get-Command -Name sqlcmd.exe -CommandType Application -ErrorAction Stop | Select-Object -First 1
+    # Continue: en PowerShell 5.1, con Stop, una línea de stderr redirigida corta el script antes de leer el código de salida
+    $ErrorActionPreference = 'Continue'
+    $output = & $sqlcmd.Source -S $env:COMPUTERNAME -E -b -h -1 -W -Q "SET NOCOUNT ON; $Query" 2>&1
+    if ($LASTEXITCODE -ne 0) {
+        throw "sqlcmd falló con código $LASTEXITCODE`: $($output | Out-String)"
+    }
+    return $output
+}
+
+function Remove-ChannelDatabase {
+    param (
+        [string]$DatabaseName = 'RetailChannelDatabase'
+    )
+
+    PrintFileName "DROP DATABASE [$DatabaseName]"
+
+    $databaseId = (Invoke-LocalSql -Query "SELECT DB_ID(N'$DatabaseName')" | Out-String).Trim()
+    if ($databaseId -eq 'NULL' -or [string]::IsNullOrWhiteSpace($databaseId)) {
+        Write-Host "La base $DatabaseName no existe; no hay nada que borrar."
+        return
+    }
+
+    # SINGLE_USER con ROLLBACK IMMEDIATE corta las conexiones abiertas del CSU anterior
+    Invoke-LocalSql -Query "ALTER DATABASE [$DatabaseName] SET SINGLE_USER WITH ROLLBACK IMMEDIATE; DROP DATABASE [$DatabaseName];" | Out-Host
+    Write-Host -ForegroundColor Green "Base $DatabaseName borrada."
+}
+
+function Test-CSUHealth {
+    # Health check del CSU: https://<CSU>/healthcheck?testname=ping, con DBCheck y RealtimeServiceCheck en Succeeded
+    param (
+        [Parameter(Mandatory = $true)]
+        [string]$RetailServerURL,
+
+        [int]$Attempts = 5,
+
+        [int]$WaitSeconds = 30
+    )
+
+    PrintFileName 'Health check del CSU'
+
+    $baseUrl = $RetailServerURL -replace '/Commerce$', ''
+    $healthCheckUrl = "$baseUrl/healthcheck?testname=ping"
+    $requiredChecks = @('DBCheck', 'RealtimeServiceCheck')
+
+    [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+
+    for ($attempt = 1; $attempt -le $Attempts; $attempt++) {
+        Write-Host "Intento $attempt de $Attempts`: $healthCheckUrl"
+        try {
+            $content = (Invoke-WebRequest -Uri $healthCheckUrl -UseBasicParsing -TimeoutSec 120 -ErrorAction Stop).Content
+
+            $results = @{}
+            foreach ($check in $requiredChecks) {
+                # Tabla HTML con columnas Test Name, Data, Result Text, Test Status y Test Severity:
+                # el check está en Data y el estado en Test Status
+                $match = [regex]::Match($content, "<td>\s*$check\s*</td>\s*<td>[^<]*</td>\s*<td>\s*([^<]*?)\s*</td>")
+                $results[$check] = if ($match.Success) { $match.Groups[1].Value } else { 'No encontrado' }
+            }
+
+            foreach ($check in $requiredChecks) {
+                $color = if ($results[$check] -eq 'Succeeded') { 'Green' } else { 'Yellow' }
+                Write-Host -ForegroundColor $color "  $check`: $($results[$check])"
+            }
+
+            if (@($requiredChecks | Where-Object { $results[$_] -ne 'Succeeded' }).Count -eq 0) {
+                return $true
+            }
+        }
+        catch {
+            Write-Host -ForegroundColor Yellow "  Sin respuesta: $($_.Exception.Message)"
+        }
+
+        if ($attempt -lt $Attempts) {
+            Start-Sleep -Seconds $WaitSeconds
+        }
+    }
+
+    return $false
+}
+
+function Invoke-CSUInstallation {
+    # Tramo común de InstallCSU.ps1 e InstallCSU.UDE.ps1, después de sus pasos previos:
+    # Hosting Bundle, DROP opcional de la base del CSU, instalador, PostInstall y health check.
+    # Usa rutas relativas: se llama desde la raíz del repositorio.
+    param (
+        [Parameter(Mandatory = $true)]
+        $Csu,
+
+        [switch]$DropChannelDatabase,
+
+        [switch]$SkipHostingBundle
+    )
+
+    if (-not $SkipHostingBundle) {
+        winget install Microsoft.DotNet.HostingBundle.10
+    }
+
+    if (-not (Test-Path -Path $Csu.SetupPath -PathType Leaf)) {
+        throw "Archivo instalador no encontrado: $($Csu.SetupPath). Revisar que CSUSetupPath del JSON tenga la ruta completa al instalador."
+    }
+
+    if ($DropChannelDatabase) {
+        Remove-ChannelDatabase
+    }
+    else {
+        Write-Host -ForegroundColor Yellow "Sin -DropChannelDatabase: si RetailChannelDatabase existe, el instalador la reutiliza."
+    }
+
+    $exitCode = Invoke-CSUInstaller -Csu $Csu
+    if ($exitCode -ne 0) {
+        throw "El instalador del CSU terminó con código $exitCode."
+    }
+
+    Invoke-CSUPostInstall -Csu $Csu
+
+    if (-not (Test-CSUHealth -RetailServerURL $Csu.RetailServerURL)) {
+        throw "El health check del CSU no dio DBCheck y RealtimeServiceCheck en Succeeded."
     }
 }

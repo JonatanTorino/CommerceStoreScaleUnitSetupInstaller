@@ -60,10 +60,13 @@ Este directorio contiene scripts de soporte y utilidades.
 
 - `CreateLocalConfigFileForCSU.ps1`: Crea un archivo de configuración para el Commerce Scale Unit a partir del archivo de muestra, completando valores que pueden ser recuperados localmente del entorno.
 - `CreateLocalConfigFileForHWS.ps1`: Crea un archivo de configuración para el Hardware Station a partir del archivo de muestra, completando valores que pueden ser recuperados localmente del entorno.
-- `InstallCSU.ps1`: Orquesta la instalación del Commerce Scale Unit.
+- `InstallCSU.ps1`: Orquesta la instalación del Commerce Scale Unit contra el HQ de la misma máquina (OneBox), escribiendo su configuración en la AxDB local.
+- `InstallCSU.UDE.ps1`: Instala el Commerce Scale Unit en un CHE contra el HQ de un UDE. Tiene los mismos parámetros y pasos que `InstallCSU.ps1`, salvo la escritura en la AxDB: el HQ del UDE se configura antes y el configuration file se descarga desde ahí. Por defecto usa `ConfigFiles\<hostname>.UDE.CSU.json`.
 - `InstallHWS.ps1`: Orquesta la instalación del Hardware Station.
 - `UpdateAxDBConfigForCSU.ps1`: Vuelve a aplicar en la AxDB las configuraciones del CSU (telemetría, AadClientIds y perfil de Commerce SDK). Útil después de restaurar un `.bak` de otro entorno sobre la AxDB.
 - `UpdateCertificateForCSU.ps1`: Actualiza los certificados para CSU. (Útil cuando se hace una rotación de certificados).
+
+`InstallCSU.ps1` e `InstallCSU.UDE.ps1` aceptan `-jsonFile`, `-DropChannelDatabase` (borra la `RetailChannelDatabase` local antes de instalar), `-skipHostingBundle` y `-skipCheckGitRepoUpdated`, y terminan con el health check del CSU (`DBCheck` y `RealtimeServiceCheck`).
 
 ## Instrucciones de Uso
 
@@ -73,12 +76,31 @@ Este directorio contiene scripts de soporte y utilidades.
 
 2. **Ejecutar el script de instalación**: 
    - Use `InstallCSU.ps1` para instalar el Commerce Scale Unit.
+   - Use `InstallCSU.UDE.ps1 -jsonFile <json del UDE>` para instalarlo contra el HQ de un UDE.
    - Use `InstallHWS.ps1` para instalar el Hardware Station.
 
 3. **Scripts de soporte**: 
    - Utilice los scripts en el directorio `Support` para verificar dependencias y actualizar configuraciones según sea necesario.
 
 Para más detalles sobre cada script, consulte los comentarios dentro de cada archivo.
+
+## Instalar un CSU contra el HQ de un UDE
+
+En un UDE no hay acceso a la AxDB, así que la configuración del HQ que `InstallCSU.ps1` escribe por SQL se carga a mano en el HQ del UDE antes de instalar. Probado con los datos de demo de Contoso (tienda Houston, entidad legal USRT).
+
+1. **HQ del UDE, antes de instalar** (en la entidad legal de la tienda):
+   - *Microsoft Entra ID applications*: los client IDs de RetailServer, POS y AsyncClient del JSON, con el usuario `RetailServiceAccount`.
+   - *Commerce shared parameters > Identity providers*: el proveedor de Microsoft Entra ID con issuer `https://sts.windows.net/<tenantId>/`; debajo, el relying party con el client ID del POS (Public, Worker) y el server resource ID `api://<RetailServerAadClientId>`.
+   - *Initialize commerce scheduler* con **Delete existing configuration = Yes**.
+   - Un channel database en el data group, con la tienda asignada, y un channel profile con la Retail Server URL del CSU (terminada en `/RetailServer/Commerce`) y la Cloud POS URL.
+   - En la tienda: el channel profile, el live channel database y el closing method **Shift**.
+   - El worker del POS con la identidad del tenant asociada y permiso para activar dispositivos.
+2. **Configuration file:** se descarga desde el channel database y se copia a `ConfigFiles`.
+3. **JSON:** `ConfigFiles\<hostname>.UDE.CSU.json` es una copia del `<hostname>.CSU.json` con tres cambios: `CSUChannelConfig` apunta al XML del paso 2, `EnvironmentId` es el del UDE y `AppInsightsInstrumentationKey` queda vacío, porque el XML ya trae las claves del HQ.
+4. **Instalación:** `.\InstallCSU.UDE.ps1 -DropChannelDatabase`. Desde una rama que no sea `main`, agregar `-skipCheckGitRepoUpdated`. Termina con el health check del CSU (`DBCheck` y `RealtimeServiceCheck` en Succeeded).
+5. **HQ del UDE, después de instalar:** full data sync **9999** sobre el channel database, revisión de las download sessions, el job **1060** si cambió la contraseña del worker y, como control final, una venta desde el POS.
+
+**Problema conocido:** si el scheduler se inicializó con *Delete existing configuration = No*, la subida falla con «RetailUploadTable is defined in Distribution schedule subjob but it does not exist in the database». Se resuelve volviendo a correr *Initialize commerce scheduler* con **Yes** y después el 9999.
 
 ---
 
